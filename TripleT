@@ -17,13 +17,12 @@
 --   • LUAU: Full type annotations, --!optimize 2
 -- ====================================================================
 
--- ── Duplicate execution guard ─────────────────────────────────────────
+-- ── Duplicate execution guard (cleanly unloads previous instance) ──────
 local _env = (type(getgenv) == "function" and getgenv()) or _G
-if _env.__VENANCE_LOADED then
-    -- Already running; silently abort
-    return
+if type(_env.__VENANCE_CLEANUP) == "function" then
+    pcall(_env.__VENANCE_CLEANUP)
+    _env.__VENANCE_CLEANUP = nil
 end
-_env.__VENANCE_LOADED = true
 
 -- ── Stealth: cloneref wrapper ─────────────────────────────────────────
 local function safeClone(svc: Instance): any
@@ -80,6 +79,11 @@ local HAS_M1RELEASE    = type(mouse1release) == "function"
 local HAS_MOUSEMOVEREL = type(mousemoverel) == "function"
 local HAS_GETHUI       = type(gethui) == "function"
 local HAS_PROTECT      = type(protect_gui) == "function"
+local HAS_FS           = type(writefile) == "function" and type(readfile) == "function" and type(isfile) == "function"
+local HAS_FOLDER       = type(isfolder) == "function" and type(makefolder) == "function"
+local HAS_LISTFILES    = type(listfiles) == "function"
+local HAS_DELFILE      = type(delfile) == "function"
+local HAS_CLIPBOARD    = type(setclipboard) == "function"
 local VIM: any = nil
 pcall(function() VIM = game:GetService("VirtualInputManager") end)
 
@@ -129,6 +133,7 @@ local S = {
     LockedPart    = nil :: BasePart?,
     LockedPlayer  = nil :: Player?,
     SilentPart    = nil :: BasePart?,
+    SilentPos     = nil :: Vector3?,
     SilentHookOk  = false,
     LastAutoFire  = 0,
     AFBurst       = 0,
@@ -161,6 +166,8 @@ local S = {
     ModelParts    = {} :: { Instance },
     HiddenOrig    = {} :: { { instance: Instance, prop: string, value: any } },
     ESPAccum      = 0,
+    MouseRemX     = 0,
+    MouseRemY     = 0,
 }
 
 -- ====================================================================
@@ -236,6 +243,7 @@ local F = {
     CHThick         = 1,
     CHColor         = Color3.fromRGB(0, 200, 255),
     ModelSwap       = "Default",
+    CustomModelId   = "",
     HitSndOn        = true,
     HitSndVol       = 0.7,
     HitSndPitch     = 1.0,
@@ -279,7 +287,197 @@ local F = {
     OrigWalk        = 16,
     OrigJump        = 50,
     OrigUseJump     = true,
+    SafeMode        = false,
+    ConfigName      = "default",
+    AutoLoadCfg     = false,
 }
+
+-- Snapshot of default flags for safe reset & type validation
+local DefaultF: { [string]: any } = {}
+for k, v in pairs(F) do
+    DefaultF[k] = v
+end
+
+-- Registry of UI setters keyed by flag name (populated as widgets are built)
+local ConfigSync: { [string]: (any) -> () } = {}
+
+local function BindFlag(flag: string, setter: (any) -> ())
+    ConfigSync[flag] = setter
+end
+
+local function SyncAllUI()
+    for flag, setter in pairs(ConfigSync) do
+        if F[flag] ~= nil then
+            pcall(setter, F[flag])
+        end
+    end
+end
+
+-- ====================================================================
+-- SAFE CONFIG SYSTEM
+-- ====================================================================
+local CFG_DIR = "vn_cfg"
+local CFG_EXT = ".json"
+local CFG_SKIP = { OrigWalk = true, OrigJump = true, OrigUseJump = true, ConfigName = true, AutoLoadCfg = true }
+
+local function SanitizeCfgName(name: string): string
+    local clean = tostring(name or ""):gsub("[^%w_%-%s]", ""):gsub("^%s+", ""):gsub("%s+$", "")
+    if clean == "" or clean:sub(1, 1) == "_" then return "default" end
+    return clean:sub(1, 32)
+end
+
+local function EnsureCfgDir(): boolean
+    if not HAS_FS then return false end
+    if HAS_FOLDER then
+        local ok, exists = pcall(isfolder, CFG_DIR)
+        if ok and not exists then
+            pcall(makefolder, CFG_DIR)
+        end
+    end
+    return true
+end
+
+local function EncodeValue(v: any): any
+    local tv = typeof(v)
+    if tv == "Color3" then
+        return { __t = "C3", r = math.floor(v.R * 255 + 0.5), g = math.floor(v.G * 255 + 0.5), b = math.floor(v.B * 255 + 0.5) }
+    elseif tv == "EnumItem" then
+        return { __t = "En", e = tostring(v) }
+    elseif tv == "boolean" or tv == "number" or tv == "string" then
+        return v
+    end
+    return nil
+end
+
+local function DecodeEnum(str: string): EnumItem?
+    if type(str) ~= "string" then return nil end
+    local kc = str:match("^Enum%.KeyCode%.([%w_]+)$")
+    if kc then
+        local ok, val = pcall(function() return (Enum.KeyCode :: any)[kc] end)
+        if ok and typeof(val) == "EnumItem" then return val end
+    end
+    local uit = str:match("^Enum%.UserInputType%.([%w_]+)$")
+    if uit then
+        local ok, val = pcall(function() return (Enum.UserInputType :: any)[uit] end)
+        if ok and typeof(val) == "EnumItem" then return val end
+    end
+    return nil
+end
+
+local function SerializeConfig(): string?
+    local out: { [string]: any } = { __ver = 4 }
+    for k, v in pairs(F) do
+        if not CFG_SKIP[k] then
+            local enc = EncodeValue(v)
+            if enc ~= nil then out[k] = enc end
+        end
+    end
+    local ok, json = pcall(function() return HttpService:JSONEncode(out) end)
+    return ok and json or nil
+end
+
+local function ApplyConfigTable(tbl: any): boolean
+    if type(tbl) ~= "table" then return false end
+    local fTbl: any = F
+    for k, raw in pairs(tbl) do
+        if k ~= "__ver" and not CFG_SKIP[k] and DefaultF[k] ~= nil then
+            local expected = typeof(DefaultF[k])
+            if expected == "Color3" and type(raw) == "table" and raw.__t == "C3" then
+                local r = math.clamp(tonumber(raw.r) or 0, 0, 255)
+                local g = math.clamp(tonumber(raw.g) or 0, 0, 255)
+                local b = math.clamp(tonumber(raw.b) or 0, 0, 255)
+                fTbl[k] = Color3.fromRGB(r, g, b)
+            elseif expected == "EnumItem" and type(raw) == "table" and raw.__t == "En" then
+                local en = DecodeEnum(raw.e)
+                if en then fTbl[k] = en end
+            elseif expected == typeof(raw) then
+                fTbl[k] = raw
+            end
+        end
+    end
+    SyncAllUI()
+    return true
+end
+
+local function SaveConfig(name: string): (boolean, string)
+    local safe = SanitizeCfgName(name)
+    local json = SerializeConfig()
+    if not json then return false, "Encode failed" end
+    if HAS_FS then
+        EnsureCfgDir()
+        local ok = pcall(writefile, CFG_DIR .. "/" .. safe .. CFG_EXT, json)
+        if ok then return true, safe end
+    end
+    if HAS_CLIPBOARD then
+        local ok = pcall(setclipboard, json)
+        if ok then return true, safe .. " (clipboard)" end
+    end
+    return false, "No filesystem/clipboard API"
+end
+
+local function LoadConfig(name: string): (boolean, string)
+    if not HAS_FS then return false, "Filesystem API unavailable" end
+    local safe = SanitizeCfgName(name)
+    local path = CFG_DIR .. "/" .. safe .. CFG_EXT
+    local okEx, exists = pcall(isfile, path)
+    if not okEx or not exists then return false, "Config not found: " .. safe end
+    local okRd, raw = pcall(readfile, path)
+    if not okRd or type(raw) ~= "string" then return false, "Read failed" end
+    local okDec, tbl = pcall(function() return HttpService:JSONDecode(raw) end)
+    if not okDec or not ApplyConfigTable(tbl) then return false, "Invalid config JSON" end
+    return true, safe
+end
+
+local function DeleteConfig(name: string): (boolean, string)
+    if not HAS_FS or not HAS_DELFILE then return false, "Delete API unavailable" end
+    local safe = SanitizeCfgName(name)
+    local path = CFG_DIR .. "/" .. safe .. CFG_EXT
+    local okEx, exists = pcall(isfile, path)
+    if not okEx or not exists then return false, "Not found" end
+    local ok = pcall(delfile, path)
+    return ok, safe
+end
+
+local function ListConfigs(): { string }
+    local list = { "default" }
+    if not HAS_FS or not HAS_LISTFILES then return list end
+    EnsureCfgDir()
+    local ok, files = pcall(listfiles, CFG_DIR)
+    if not ok or type(files) ~= "table" then return list end
+    local seen = { default = true }
+    for _, fp in ipairs(files) do
+        local name = tostring(fp):match("([^/\\]+)%.json$")
+        if name and name:sub(1, 1) ~= "_" and not seen[name] then
+            seen[name] = true
+            table.insert(list, name)
+        end
+    end
+    return list
+end
+
+local function SetAutoLoad(name: string?)
+    if not HAS_FS then return end
+    EnsureCfgDir()
+    local path = CFG_DIR .. "/_autoload.txt"
+    if name and name ~= "" then
+        pcall(writefile, path, SanitizeCfgName(name))
+    elseif HAS_DELFILE then
+        local okEx, exists = pcall(isfile, path)
+        if okEx and exists then pcall(delfile, path) end
+    end
+end
+
+local function GetAutoLoad(): string?
+    if not HAS_FS then return nil end
+    local path = CFG_DIR .. "/_autoload.txt"
+    local okEx, exists = pcall(isfile, path)
+    if not okEx or not exists then return nil end
+    local okRd, raw = pcall(readfile, path)
+    if okRd and type(raw) == "string" and raw ~= "" then
+        return SanitizeCfgName(raw)
+    end
+    return nil
+end
 
 -- ====================================================================
 -- SAFE DRAWING LAYER
@@ -340,10 +538,30 @@ local RayP = RaycastParams.new()
 RayP.FilterType = Enum.RaycastFilterType.Exclude
 
 local function WallBlocked(origin: Vector3, target: Vector3, ignore: { Instance }?): boolean
-    RayP.FilterDescendantsInstances = ignore or {}
-    local ok, r = pcall(workspace.Raycast, workspace, origin, target - origin, RayP)
+    local filter: { Instance } = {}
+    if ignore then
+        for _, inst in pairs(ignore) do
+            if typeof(inst) == "Instance" then
+                table.insert(filter, inst)
+            end
+        end
+    end
+    RayP.FilterDescendantsInstances = filter
+    RayP.IgnoreWater = true
+    local dir = target - origin
+    if dir.Magnitude < 0.01 then return false end
+    local ok, r = pcall(workspace.Raycast, workspace, origin, dir, RayP)
     if not ok or not r then return false end
-    local m = r.Instance:FindFirstAncestorOfClass("Model")
+    local hit = r.Instance
+    -- Ignore non-collidable or fully transparent barrier parts
+    if not hit.CanCollide or hit.Transparency >= 0.95 then
+        table.insert(filter, hit)
+        RayP.FilterDescendantsInstances = filter
+        local ok2, r2 = pcall(workspace.Raycast, workspace, r.Position + dir.Unit * 0.05, target - (r.Position + dir.Unit * 0.05), RayP)
+        if not ok2 or not r2 then return false end
+        hit = r2.Instance
+    end
+    local m = hit:FindFirstAncestorOfClass("Model")
     return not (m and m:FindFirstChildOfClass("Humanoid"))
 end
 
@@ -416,7 +634,10 @@ local function Predict(pl: Player, part: BasePart): Vector3
     if vel.Magnitude < 0.3 then return pos end
     local dist = (pos - Camera.CFrame.Position).Magnitude
     local t = (dist / math.max(F.BulletSpeed, 1) + (F.PredictPing and S.PingS or 0)) * F.PredictMult
-    return pos + vel * t + accel * (0.5 * t * t)
+    local res = pos + vel * t + accel * (0.5 * t * t)
+    -- Guard against NaN/Inf
+    if res.X ~= res.X or res.Y ~= res.Y or res.Z ~= res.Z then return pos end
+    return res
 end
 
 local function Curve(a: number, c: string): number
@@ -517,7 +738,8 @@ local function ClearModelSwap()
     for _, entry in ipairs(S.HiddenOrig) do
         if entry.instance and entry.instance.Parent then
             pcall(function()
-                (entry.instance :: any)[entry.prop] = entry.value
+                local inst: any = entry.instance
+                inst[entry.prop] = entry.value
                 if entry.instance:IsA("BasePart") then
                     entry.instance.LocalTransparencyModifier = 0
                 end
@@ -567,6 +789,8 @@ local function ApplyModelSwap()
         assetId = 91396026950104
     elseif F.ModelSwap == "TripleT2" then
         assetId = 138151705692565
+    elseif F.ModelSwap == "Custom" then
+        assetId = tonumber(F.CustomModelId)
     end
     if not assetId then return end
 
@@ -1102,6 +1326,15 @@ local function WSlider(tab: string, text: string, minV: number, maxV: number, de
         if cb then cb(val) end
     end
 
+    local function Set(v: number)
+        val = math.clamp(math.floor(v + 0.5), minV, maxV)
+        local pct = math.clamp((val - minV) / math.max(maxV - minV, 1), 0, 1)
+        fill.Size = UDim2.new(pct, 0, 1, 0)
+        thumb.Position = UDim2.new(pct, -5, 0.5, -5)
+        vLbl.Text = tostring(val)
+        if cb then cb(val) end
+    end
+
     hit.InputBegan:Connect(function(i)
         if i.UserInputType == Enum.UserInputType.MouseButton1 then
             dragging = true; upd(i.Position.X)
@@ -1113,7 +1346,7 @@ local function WSlider(tab: string, text: string, minV: number, maxV: number, de
     Conn(UserInputService.InputEnded:Connect(function(i)
         if i.UserInputType == Enum.UserInputType.MouseButton1 then dragging = false end
     end))
-    return { Get = function() return val end }
+    return { Set = Set, Get = function() return val end }
 end
 
 local function WDropdown(tab: string, text: string, opts: { string }, default: string, cb: ((string) -> ())?): { Get: () -> string }
@@ -1170,7 +1403,12 @@ local function WDropdown(tab: string, text: string, opts: { string }, default: s
             end)
         end
     end)
-    return { Get = function() return sel end }
+    local function Set(opt: string)
+        sel = opt
+        ddBtn.Text = opt .. "  ▾"
+        if cb then cb(opt) end
+    end
+    return { Set = Set, Get = function() return sel end }
 end
 
 local function WButton(tab: string, text: string, cb: (() -> ())?)
@@ -1244,7 +1482,13 @@ local function WKeybind(tab: string, text: string, dk: any, du: boolean, cb: ((a
             Stop(); if cb then cb(ck, cu) end
         end)
     end)
-    return { Get = function() return ck, cu end }
+    local function Set(k: any, u: boolean?)
+        ck = k
+        cu = if u ~= nil then u else (typeof(k) == "EnumItem" and (k :: EnumItem).EnumType == Enum.UserInputType)
+        kbBtn.Text = KN(ck)
+        if cb then cb(ck, cu) end
+    end
+    return { Set = Set, Get = function() return ck, cu end }
 end
 
 local function WColorPicker(tab: string, text: string, default: Color3, cb: ((Color3) -> ())?)
@@ -1306,6 +1550,58 @@ local function WColorPicker(tab: string, text: string, default: Color3, cb: ((Co
             Size = open and UDim2.new(1, -6, 0, 52) or UDim2.new(1, -6, 0, 0),
         }):Play()
     end)
+    local function Set(c: Color3)
+        R = math.floor(c.R * 255 + 0.5)
+        G = math.floor(c.G * 255 + 0.5)
+        B = math.floor(c.B * 255 + 0.5)
+        prev.BackgroundColor3 = c
+        if cb then cb(c) end
+    end
+    return { Set = Set, Get = function() return Color3.fromRGB(R, G, B) end }
+end
+
+local function WInput(tab: string, text: string, placeholder: string, default: string, cb: ((string) -> ())?): { Set: (string) -> (), Get: () -> string }
+    local parent = pages[tab]
+    local val = default or ""
+    local row = MkFrame({
+        Size = UDim2.new(1, -6, 0, 28), BackgroundColor3 = T.Card, BorderSizePixel = 0,
+        LayoutOrder = NextOrder(tab), Parent = parent,
+    })
+    MkCorner(row, 4)
+    MkLabel({
+        Size = UDim2.new(0.45, -10, 1, 0), Position = UDim2.new(0, 10, 0, 0),
+        Text = text, TextColor3 = T.Text, TextSize = 12, Parent = row,
+    })
+    local boxW = MkFrame({
+        Size = UDim2.new(0.53, -8, 0, 20), Position = UDim2.new(0.47, 0, 0.5, -10),
+        BackgroundColor3 = T.Input, BorderSizePixel = 0, Parent = row,
+    })
+    MkCorner(boxW, 4); MkStroke(boxW, T.Border, 1)
+    local tb = Instance.new("TextBox")
+    tb.Size = UDim2.new(1, -10, 1, 0)
+    tb.Position = UDim2.new(0, 5, 0, 0)
+    tb.BackgroundTransparency = 1
+    tb.Font = T.FCode
+    tb.TextSize = 11
+    tb.TextColor3 = T.TextHi
+    tb.PlaceholderColor3 = T.TextMuted
+    tb.PlaceholderText = placeholder
+    tb.Text = val
+    tb.ClearTextOnFocus = false
+    tb.TextXAlignment = Enum.TextXAlignment.Left
+    tb.Parent = boxW
+    tb.Focused:Connect(function() S.BindCapture = true end)
+    tb.FocusLost:Connect(function()
+        S.BindCapture = false
+        val = tb.Text
+        if cb then cb(val) end
+    end)
+    local function Set(v: string)
+        val = v or ""
+        tb.Text = val
+        if cb then cb(val) end
+    end
+    return { Set = Set, Get = function() return val end }
 end
 
 -- ====================================================================
@@ -1503,8 +1799,12 @@ WButton("Colors", "Crosshair: White", function() F.CHColor = Color3.fromRGB(255,
 
 -- ── CHARACTER ─────────────────────────────────────────────────────────
 WSection("Character", "Model Swap (Invisible Avatar)")
-WDropdown("Character", "Player Model", { "Default", "TungTungSahur", "TripleT2" }, "Default", function(v)
+WDropdown("Character", "Player Model", { "Default", "TungTungSahur", "TripleT2", "Custom" }, "Default", function(v)
     F.ModelSwap = v; ApplyModelSwap()
+end)
+WInput("Character", "Custom Asset ID", "e.g. 91396026950104", "", function(v)
+    F.CustomModelId = v:gsub("%D", "")
+    if F.ModelSwap == "Custom" then ApplyModelSwap() end
 end)
 WButton("Character", "Re-Apply Model Swap", function() ApplyModelSwap() end)
 WButton("Character", "Restore Default Avatar", function()
@@ -1587,6 +1887,60 @@ local FullDestroy: () -> ()
 WButton("Misc", "Unload Script", function() FullDestroy() end)
 
 -- ── SETTINGS ──────────────────────────────────────────────────────────
+WSection("Settings", "Safe Configs")
+WLabel("Settings", HAS_FS and ("Filesystem: OK (" .. CFG_DIR .. "/)") or "Filesystem: unavailable (clipboard only)", HAS_FS and T.Success or T.Warn)
+local cfgInput = WInput("Settings", "Config Name", "default", F.ConfigName, function(v)
+    F.ConfigName = SanitizeCfgName(v)
+end)
+local cfgList = ListConfigs()
+local cfgDrop = WDropdown("Settings", "Select Config", cfgList, cfgList[1] or "default", function(v)
+    F.ConfigName = v
+    cfgInput.Set(v)
+end)
+WButton("Settings", "Save Config", function()
+    local ok, msg = SaveConfig(F.ConfigName)
+    Notify("config", ok and ("Saved: " .. msg) or msg, 2.5, ok and T.Success or T.Danger)
+end)
+WButton("Settings", "Load Config", function()
+    local ok, msg = LoadConfig(F.ConfigName)
+    Notify("config", ok and ("Loaded: " .. msg) or msg, 2.5, ok and T.Accent or T.Danger)
+end)
+WButton("Settings", "Delete Config", function()
+    local ok, msg = DeleteConfig(F.ConfigName)
+    Notify("config", ok and ("Deleted: " .. msg) or msg, 2.5, ok and T.Warn or T.Danger)
+end)
+local autoLoadInit = GetAutoLoad()
+WToggle("Settings", "Auto-Load Config on Boot", autoLoadInit ~= nil, function(v)
+    F.AutoLoadCfg = v
+    SetAutoLoad(v and F.ConfigName or nil)
+    Notify("config", v and ("Auto-Load: " .. SanitizeCfgName(F.ConfigName)) or "Auto-Load disabled", 2, T.Accent)
+end)
+WButton("Settings", "Export to Clipboard", function()
+    local json = SerializeConfig()
+    if json and HAS_CLIPBOARD and pcall(setclipboard, json) then
+        Notify("config", "Copied JSON to clipboard", 2, T.Success)
+    else
+        Notify("config", "Clipboard unavailable", 2, T.Danger)
+    end
+end)
+WButton("Settings", "Safe Mode (Legit Only)", function()
+    F.AAOn = false; F.SilentAim = false; F.FlyOn = false; F.NoclipOn = false
+    F.SpeedOn = false; F.JumpOn = false; F.InfJump = false; F.AutoFire = false; F.TriggerOn = false
+    F.AimbotMethod = "Mouse"; F.AimbotSmooth = 14; F.AimbotFOV = 80
+    local h = GetHum()
+    if h then
+        h.AutoRotate = true
+        h.WalkSpeed = F.OrigWalk
+    end
+    if S.FlyBV then pcall(function() (S.FlyBV :: BodyVelocity):Destroy() end); S.FlyBV = nil end
+    if S.FlyBG then pcall(function() (S.FlyBG :: BodyGyro):Destroy() end); S.FlyBG = nil end
+    Notify("safe mode", "Rage & movement mods disabled", 2.5, T.Success)
+end)
+WButton("Settings", "Reset All to Defaults", function()
+    ApplyConfigTable(DefaultF)
+    Notify("config", "All settings reset to defaults", 2.5, T.Accent)
+end)
+WSpacer("Settings")
 WSection("Settings", "Menu Keybind")
 WKeybind("Settings", "Toggle Menu", Enum.KeyCode.Insert, false, function(k, u)
     F.MenuKey = k; F.MenuKeyUIT = u
@@ -1608,7 +1962,10 @@ WLabel("Settings", (type(cloneref) == "function") and "CloneRef: active" or "Clo
 -- ====================================================================
 FullDestroy = function()
     S.Destroyed = true
-    _env.__VENANCE_LOADED = nil  -- Allow re-execution
+    F.SilentAim = false
+    S.SilentPart = nil
+    S.SilentPos = nil
+    _env.__VENANCE_CLEANUP = nil
     CloseActiveDrop()
     ClearModelSwap()
     for _, rs in ipairs(S.RenderSteps) do pcall(function() RunService:UnbindFromRenderStep(rs) end) end
@@ -1664,18 +2021,51 @@ for _ = 1, 4 do table.insert(D.CHO, NLine(Color3.new(0, 0, 0), 3)) end
 for _ = 1, 4 do table.insert(D.HM,  NLine(Color3.fromRGB(255, 50, 50), 2.5)) end
 
 -- ====================================================================
--- SILENT AIM HOOK
+-- SILENT AIM HOOK (Raycast + FindPartOnRay + Mouse.Hit/Target + Remotes)
 -- ====================================================================
+local HAS_CHECKCALLER = type(checkcaller) == "function"
+local LP_MOUSE: Mouse? = nil
+pcall(function() LP_MOUSE = LP:GetMouse() end)
+
 local function SetupSilent()
     if not HAS_HOOK then return end
     pcall(function()
-        local orig
-        orig = hookmetamethod(game, "__namecall", function(self, ...)
+        local origNamecall
+        origNamecall = hookmetamethod(game, "__namecall", function(self, ...)
+            if S.Destroyed or not F.SilentAim or not S.SilentPart or not S.SilentPart.Parent then
+                return origNamecall(self, ...)
+            end
+            if HAS_CHECKCALLER and checkcaller() then
+                return origNamecall(self, ...)
+            end
+
             local method = HAS_NAMECALL and getnamecallmethod() or ""
-            if F.SilentAim and S.SilentPart and S.SilentPart.Parent
-                and (method == "FireServer" or method == "InvokeServer" or method == "FireAllClients"
-                    or method == "fire" or method == "Fire") then
-                local spoofPos = S.SilentPart.Position
+            local spoofPos = S.SilentPos or S.SilentPart.Position
+
+            -- 1. Client-side Raycast redirection (workspace:Raycast)
+            if self == workspace and method == "Raycast" then
+                local args = { ... }
+                local origin = args[1]
+                local dir = args[2]
+                if typeof(origin) == "Vector3" and typeof(dir) == "Vector3" and dir.Magnitude > 0.01 then
+                    args[2] = (spoofPos - origin).Unit * dir.Magnitude
+                    return origNamecall(self, table.unpack(args))
+                end
+            end
+
+            -- 2. Legacy Raycast redirection (FindPartOnRay*)
+            if self == workspace and (method == "FindPartOnRay" or method == "FindPartOnRayWithIgnoreList" or method == "FindPartOnRayWithWhitelist") then
+                local args = { ... }
+                local ray = args[1]
+                if typeof(ray) == "Ray" and ray.Direction.Magnitude > 0.01 then
+                    args[1] = Ray.new(ray.Origin, (spoofPos - ray.Origin).Unit * ray.Direction.Magnitude)
+                    return origNamecall(self, table.unpack(args))
+                end
+            end
+
+            -- 3. RemoteEvent / RemoteFunction argument spoofing
+            if method == "FireServer" or method == "InvokeServer" or method == "FireAllClients"
+                or method == "fire" or method == "Fire" then
                 local args = { ... }
                 local replaced = false
                 for idx = 1, #args do
@@ -1703,10 +2093,30 @@ local function SetupSilent()
                         if replaced and not F.SilentAllArgs then break end
                     end
                 end
-                if replaced then return orig(self, table.unpack(args)) end
+                if replaced then return origNamecall(self, table.unpack(args)) end
             end
-            return orig(self, ...)
+
+            return origNamecall(self, ...)
         end)
+
+        -- 4. Mouse.Hit / Mouse.Target spoofing
+        local origIndex
+        origIndex = hookmetamethod(game, "__index", function(self, key)
+            if not S.Destroyed and F.SilentAim and S.SilentPart and S.SilentPart.Parent then
+                if not (HAS_CHECKCALLER and checkcaller()) then
+                    if LP_MOUSE and self == LP_MOUSE then
+                        local spoofPos = S.SilentPos or S.SilentPart.Position
+                        if key == "Hit" then
+                            return CFrame.new(spoofPos)
+                        elseif key == "Target" then
+                            return S.SilentPart
+                        end
+                    end
+                end
+            end
+            return origIndex(self, key)
+        end)
+
         S.SilentHookOk = true
     end)
 end
@@ -2055,7 +2465,7 @@ end))
 -- ====================================================================
 -- AIMBOT TARGETING
 -- ====================================================================
-local HITBOX_ORDER = { "Head", "UpperTorso", "LowerTorso", "HumanoidRootPart" }
+local HITBOX_ORDER = { "Head", "UpperTorso", "Torso", "LowerTorso", "HumanoidRootPart" }
 
 local function AimbotActive(): boolean
     if not F.AimbotOn then return false end
@@ -2149,8 +2559,10 @@ end
 -- ====================================================================
 local TRIG_PARTS = { "Head", "HumanoidRootPart", "UpperTorso", "LowerTorso" }
 
-RunService:BindToRenderStep(RENDER_NAME, Enum.RenderPriority.Camera.Value + 10, function(dt)
+RunService:BindToRenderStep(RENDER_NAME, Enum.RenderPriority.Last.Value, function(dt)
     if S.Destroyed then return end
+    Camera = workspace.CurrentCamera
+    if not Camera then return end
 
     UpdatePing()
     local vp = Camera.ViewportSize; local vc = Vector2.new(vp.X / 2, vp.Y / 2)
@@ -2278,78 +2690,96 @@ RunService:BindToRenderStep(RENDER_NAME, Enum.RenderPriority.Camera.Value + 10, 
         for _, l in ipairs(D.HM) do l.Visible = false end
     end
 
-    -- ── AIMBOT ──────────────────────────────────────────────────────
-    if aimed and not S.BindCapture then
+    -- ── AIMBOT & SILENT AIM ─────────────────────────────────────────
+    if (aimed or F.SilentAim) and not S.BindCapture then
         local tp, part = GetTarget()
         if tp and part then
             if F.SilentAim then
-                local silPart = part.Parent and part.Parent:FindFirstChild(F.SilentHitbox) :: BasePart?
-                S.SilentPart = silPart or part
+                local silPart = (part.Parent and part.Parent:FindFirstChild(F.SilentHitbox) :: BasePart?) or part
+                S.SilentPart = silPart
+                S.SilentPos = (S.LockedPlayer and silPart) and Predict(S.LockedPlayer, silPart) or tp
             else
                 S.SilentPart = nil
+                S.SilentPos = nil
             end
 
-            local cf = Camera.CFrame; local desired = CFrame.lookAt(cf.Position, tp)
-            local sp, vis = Camera:WorldToViewportPoint(tp)
-            local inDZ = sp and vis and (Vector2.new(sp.X, sp.Y) - vc).Magnitude < F.AimDeadZone
+            if aimed then
+                local cf = Camera.CFrame
+                local desired = ((tp - cf.Position).Magnitude >= 0.01) and CFrame.lookAt(cf.Position, tp) or cf
+                local sp, vis = Camera:WorldToViewportPoint(tp)
+                local inDZ = sp and vis and (Vector2.new(sp.X, sp.Y) - vc).Magnitude < F.AimDeadZone
 
-            local effSmooth = F.AimbotSmooth
-            if F.DistSmooth then
-                local dist = (tp - cf.Position).Magnitude
-                local prox = math.clamp(1 - dist / 500, 0.1, 1)
-                effSmooth = math.max(1, F.AimbotSmooth * (1 - prox * 0.7))
-            end
+                local effSmooth = F.AimbotSmooth
+                if F.DistSmooth then
+                    local dist = (tp - cf.Position).Magnitude
+                    local prox = math.clamp(1 - dist / 500, 0.1, 1)
+                    effSmooth = math.max(1, F.AimbotSmooth * (1 - prox * 0.7))
+                end
 
-            if not (F.SilentAim and S.SilentHookOk) and not inDZ then
-                if F.AimbotMethod == "Camera" then
-                    if effSmooth <= 1 then
-                        Camera.CFrame = desired
-                    else
-                        local k = 20 / math.max(effSmooth, 1.1)
-                        local alpha = Curve(math.clamp(1 - math.exp(-k * dt), 0, 1), F.AimCurve)
-                        Camera.CFrame = cf:Lerp(desired, alpha)
-                        if F.AimbotMicroCorr then
-                            local nsp, nv = Camera:WorldToViewportPoint(tp)
-                            if nv and (Vector2.new(nsp.X, nsp.Y) - vc).Magnitude < 1 then Camera.CFrame = desired end
+                if not (F.SilentAim and S.SilentHookOk) and not inDZ then
+                    if F.AimbotMethod == "Camera" then
+                        if effSmooth <= 1 then
+                            Camera.CFrame = desired
+                        else
+                            local k = 22 / math.max(effSmooth, 1.1)
+                            local alpha = Curve(math.clamp(1 - math.exp(-k * dt), 0, 1), F.AimCurve)
+                            Camera.CFrame = cf:Lerp(desired, alpha)
+                            if F.AimbotMicroCorr then
+                                local nsp, nv = Camera:WorldToViewportPoint(tp)
+                                if nv and (Vector2.new(nsp.X, nsp.Y) - vc).Magnitude < 1.5 then Camera.CFrame = desired end
+                            end
                         end
-                    end
-                elseif F.AimbotMethod == "Mouse" and sp and vis then
-                    local delta = Vector2.new(sp.X, sp.Y) - vc
-                    if delta.Magnitude > F.AimDeadZone then
-                        local mv = Curve(math.clamp(dt * 10, 0, 1), F.AimCurve)
-                        local mx = (delta.X / effSmooth) * mv; local my = (delta.Y / effSmooth) * mv
-                        if HAS_MOUSEMOVEREL then
-                            pcall(mousemoverel, mx, my)
-                        elseif VIM then
-                            local cur = UserInputService:GetMouseLocation()
-                            pcall(function() VIM:SendMouseMoveEvent(cur.X + mx, cur.Y + my, game) end)
+                    elseif F.AimbotMethod == "Mouse" and sp and vis then
+                        local delta = Vector2.new(sp.X, sp.Y) - vc
+                        if delta.Magnitude > F.AimDeadZone then
+                            -- Frame-rate independent exponential smoothing + sub-pixel accumulator
+                            local k = 25 / math.max(effSmooth, 1)
+                            local gain = Curve(math.clamp(1 - math.exp(-k * dt), 0, 1), F.AimCurve)
+                            local rawX = delta.X * gain + S.MouseRemX
+                            local rawY = delta.Y * gain + S.MouseRemY
+                            local moveX = math.modf(rawX)
+                            local moveY = math.modf(rawY)
+                            S.MouseRemX = rawX - moveX
+                            S.MouseRemY = rawY - moveY
+                            if moveX ~= 0 or moveY ~= 0 then
+                                if HAS_MOUSEMOVEREL then
+                                    pcall(mousemoverel, moveX, moveY)
+                                elseif VIM then
+                                    local cur = UserInputService:GetMouseLocation()
+                                    pcall(function() VIM:SendMouseMoveEvent(cur.X + moveX, cur.Y + moveY, game) end)
+                                end
+                            end
+                        else
+                            S.MouseRemX = 0; S.MouseRemY = 0
                         end
                     end
                 end
-            end
 
-            if F.AutoFire and not inDZ then
-                local now2 = tick()
-                if now2 - S.LastAutoFire >= F.AutoFireDelay / 1000 and S.AFBurst < F.AutoFireBurst then
-                    if not UserInputService:IsMouseButtonPressed(Enum.UserInputType.MouseButton1) then
-                        S.LastAutoFire = now2; S.AFBurst += 1
-                        if M1Down() then task.delay(0.033, function() if not S.Destroyed then pcall(M1Up) end end) end
+                if F.AutoFire and not inDZ then
+                    local now2 = tick()
+                    if now2 - S.LastAutoFire >= F.AutoFireDelay / 1000 and S.AFBurst < F.AutoFireBurst then
+                        if not UserInputService:IsMouseButtonPressed(Enum.UserInputType.MouseButton1) then
+                            S.LastAutoFire = now2; S.AFBurst += 1
+                            if M1Down() then task.delay(0.033, function() if not S.Destroyed then pcall(M1Up) end end) end
+                        end
                     end
                 end
-            end
 
-            if F.AimLine and sp and vis then
-                D.AimLine.From = vc; D.AimLine.To = Vector2.new(sp.X, sp.Y); D.AimLine.Visible = true
-            else D.AimLine.Visible = false end
-            if F.TargetDot and sp and vis then
-                D.TgtDot.Position = Vector2.new(sp.X, sp.Y); D.TgtDot.Visible = true
-            else D.TgtDot.Visible = false end
+                if F.AimLine and sp and vis then
+                    D.AimLine.From = vc; D.AimLine.To = Vector2.new(sp.X, sp.Y); D.AimLine.Visible = true
+                else D.AimLine.Visible = false end
+                if F.TargetDot and sp and vis then
+                    D.TgtDot.Position = Vector2.new(sp.X, sp.Y); D.TgtDot.Visible = true
+                else D.TgtDot.Visible = false end
+            else
+                D.AimLine.Visible = false; D.TgtDot.Visible = false; S.AFBurst = 0
+            end
         else
-            S.LockedPart = nil; S.LockedPlayer = nil; S.SilentPart = nil; S.AFBurst = 0
+            S.LockedPart = nil; S.LockedPlayer = nil; S.SilentPart = nil; S.SilentPos = nil; S.AFBurst = 0
             D.AimLine.Visible = false; D.TgtDot.Visible = false
         end
     else
-        S.LockedPart = nil; S.LockedPlayer = nil; S.SilentPart = nil; S.AFBurst = 0
+        S.LockedPart = nil; S.LockedPlayer = nil; S.SilentPart = nil; S.SilentPos = nil; S.AFBurst = 0
         D.AimLine.Visible = false; D.TgtDot.Visible = false
     end
 
@@ -2516,4 +2946,17 @@ table.insert(S.RenderSteps, RENDER_NAME)
 -- ====================================================================
 -- BOOT
 -- ====================================================================
-Notify("venance", "v4.0 loaded  ·  Stealth Build  ·  Insert to toggle", 4, T.Accent)
+_env.__VENANCE_CLEANUP = FullDestroy
+do
+    local autoCfg = GetAutoLoad()
+    if autoCfg then
+        local ok, msg = LoadConfig(autoCfg)
+        if ok then
+            Notify("venance", "v4.0 loaded  ·  Config: " .. msg, 4, T.Success)
+        else
+            Notify("venance", "v4.0 loaded  ·  Stealth Build  ·  Insert to toggle", 4, T.Accent)
+        end
+    else
+        Notify("venance", "v4.0 loaded  ·  Stealth Build  ·  Insert to toggle", 4, T.Accent)
+    end
+end
